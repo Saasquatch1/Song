@@ -20,6 +20,8 @@ from multiprocessing import Pool
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
+import popups
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 W, H, FPS = 1080, 1920, 30
 
@@ -43,6 +45,7 @@ SECTION_BG = {
     "verse":  ((14, 20, 28), (48, 30, 24)),
     "chorus": ((44, 16, 10), (104, 40, 20)),
     "bridge": ((28, 4, 8), (6, 0, 2)),
+    "fixed":  ((8, 26, 22), (22, 58, 40)),
     "outro":  ((10, 14, 26), (30, 22, 50)),
     "sleep":  ((6, 8, 16), (18, 14, 34)),
 }
@@ -141,6 +144,56 @@ def radial_glow(size, color, strength=1.0):
     return Image.fromarray(arr, "RGBA")
 
 
+def skyline(accent, seed):
+    """Night-city silhouette with lit windows, bottom edge sits on the horizon."""
+    rnd = random.Random(seed)
+    h = 760
+    img = Image.new("RGBA", (W, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    for layer, (shade, hmin, hmax, win_a) in enumerate(((0.10, 260, 700, 70), (0.16, 120, 420, 130))):
+        x = -rnd.randint(0, 80)
+        while x < W:
+            bw = rnd.randint(70, 170)
+            bh = rnd.randint(hmin, hmax)
+            if abs(x + bw / 2 - W / 2) < 260 and layer == 1:
+                bh = int(bh * 0.6)  # keep the stage area open
+            col = tuple(int(10 + c * shade) for c in accent) + (255,)
+            d.rectangle([x, h - bh, x + bw, h], fill=col)
+            if rnd.random() < 0.3:  # antenna
+                d.rectangle([x + bw // 2 - 2, h - bh - 40, x + bw // 2 + 2, h - bh], fill=col)
+                d.ellipse([x + bw // 2 - 5, h - bh - 46, x + bw // 2 + 5, h - bh - 36], fill=accent + (200,))
+            for wy in range(h - bh + 16, h - 10, 26):
+                for wx in range(x + 12, x + bw - 14, 22):
+                    if rnd.random() < 0.38:
+                        d.rectangle([wx, wy, wx + 9, wy + 13], fill=tuple(min(255, int(c * 1.1)) for c in accent) + (win_a,))
+            x += bw + rnd.randint(4, 30)
+    return img
+
+
+def rays_img(size):
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    c = size / 2
+    n = 14
+    for k in range(n):
+        a0 = 2 * math.pi * k / n
+        a1 = a0 + math.pi / n
+        d.polygon([(c, c), (c + c * 1.5 * math.cos(a0), c + c * 1.5 * math.sin(a0)),
+                   (c + c * 1.5 * math.cos(a1), c + c * 1.5 * math.sin(a1))], fill=(255, 220, 190, 34))
+    yy, xx = np.mgrid[0:size, 0:size]
+    fade = np.clip(1 - np.sqrt((xx - c) ** 2 + (yy - c) ** 2) / c, 0, 1) ** 0.8
+    a = np.asarray(img.getchannel("A"), dtype=np.float32) * fade
+    img.putalpha(Image.fromarray(a.astype(np.uint8)))
+    return img
+
+
+def scrim_img():
+    img = Image.new("RGBA", (W, 760), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([40, 150, W - 40, 610], radius=120, fill=(0, 0, 0, 120))
+    return img.filter(ImageFilter.GaussianBlur(60))
+
+
 def wrap(text, fnt, width):
     rows = _wrap(text, fnt, width)
     if len(rows) == 2:  # prefer breaking after a comma near the middle
@@ -200,6 +253,12 @@ class Assets:
         self.glow = radial_glow(900, ORANGE)
         self.glow_red = radial_glow(900, (220, 30, 40))
         self.glow_blue = radial_glow(900, (110, 120, 220))
+        self.glow_green = radial_glow(900, (60, 200, 120))
+        self.rain_green = code_texture((80, 220, 140), 4)
+        self.sky = {k: skyline(c, 11) for k, c in
+                    (("orange", ORANGE), ("red", (230, 50, 50)), ("blue", (140, 150, 240)), ("green", (90, 230, 150)))}
+        self.rays = rays_img(1300)
+        self.scrim = scrim_img()
         self.cache = {}
 
     def lyric(self, i, kind):
@@ -326,16 +385,29 @@ def robot_pose(t):
             st["lift"] = 1 + bi % 2
             tilt = -8 * math.sin(math.pi * b / 2)
     elif sec == "bridge":
-        rnd = random.Random(int(t * FPS))
+        # the world is on fire; the robot is completely unbothered
         dy = -6 * abs(math.sin(math.pi * b / 2))
         tilt = 3 * math.sin(math.pi * b / 4)
         st["armL"] = st["armR"] = -1
-        st["eyes"] = "x" if (t % 2.3) < 0.5 else st["eyes"]
-        st["color"], st["dark"], st["light"] = (200, 70, 70), (140, 40, 44), (230, 120, 110)
-        if rnd.random() < 0.12:
-            dx = rnd.uniform(-30, 30)
-        if t > 164 and (bi % 2 == 0):
-            st["armR"] = 1  # "here's a better version" — smug wave
+        if t >= 159.5:  # being asked nicely… nods, rolls up a sleeve
+            dy = -10 * abs(math.sin(math.pi * b))
+            st["armR"] = 0 if bi % 2 else -1
+        if t >= 162.5:  # "on it"
+            st["armL"] = st["armR"] = 0
+            st["lift"] = 1 + bi % 2
+            dy = -14 * abs(math.sin(math.pi * b))
+    elif sec == "fixed":
+        # fixed in seconds, like it's nothing — cheerful little dance
+        st["eyes"] = "happy" if st["eyes"] == "open" else st["eyes"]
+        hop = abs(math.sin(math.pi * b))
+        dy = -34 * hop
+        dx = 70 * math.sin(math.pi * b / 2)
+        land = math.exp(-f * 9)
+        sy, sx = 1 - 0.1 * land, 1 + 0.1 * land
+        st["armR"] = 1 if bi % 2 == 0 else 0
+        st["armL"] = -1 if bi % 2 == 0 else 0
+        st["lift"] = 1 + bi % 2
+        tilt = -5 * math.sin(math.pi * b / 2)
     elif sec == "outro":
         dy = -8 * abs(math.sin(math.pi * b / 2))
         tilt = 6 * math.sin(math.pi * b / 4)
@@ -367,11 +439,11 @@ ROBOT_SCALE = 1.75
 
 def draw_floor(img, t, sec):
     d = ImageDraw.Draw(img)
-    col = {"bridge": (120, 20, 30), "outro": (70, 70, 140), "sleep": (40, 40, 90)}.get(sec, ORANGE_D)
+    col = {"bridge": (120, 20, 30), "fixed": (40, 150, 90), "outro": (70, 70, 140), "sleep": (40, 40, 90)}.get(sec, ORANGE_D)
     hy = FLOOR_Y
     d.rectangle([0, hy, W, H], fill=tuple(int(c * 0.18) for c in col))
     b = beat_pos(t)
-    speed = {"chorus": 1.0, "verse": 0.5, "intro": 0.35, "bridge": 0.15}.get(sec, 0.1)
+    speed = {"chorus": 1.0, "verse": 0.5, "intro": 0.35, "bridge": 0.15, "fixed": 0.6}.get(sec, 0.1)
     off = (b * speed) % 1
     for k in range(14):
         y = hy + (H - hy) * ((k + off) / 14) ** 2.2
@@ -452,11 +524,11 @@ def draw_bubble(img, t, li, rx, ry):
     if li < 0 or not LINES[li].get("bubble"):
         return
     start = LINES[li]["t"]
-    dur = min(3.2, line_end(li) - start)
+    dur = min(LINES[li].get("bubble_dur", 3.2), line_end(li) - start)
     age = t - start
     if not (0 <= age < dur):
         return
-    text = LINES[li]["text"].split(",")[0]
+    text = LINES[li].get("bubble_text") or LINES[li]["text"].split(",")[0]
     if text.startswith("You're"):
         text += "!"
     fnt = font(F_MONO, 40)
@@ -526,23 +598,33 @@ def render_frame(A, t):
     beat_hit = math.exp(-f * 6)
 
     # code rain
-    rain = {"bridge": A.rain_red, "outro": A.rain_blue, "sleep": A.rain_blue}.get(sec, A.rain)
+    rain = {"bridge": A.rain_red, "fixed": A.rain_green, "outro": A.rain_blue, "sleep": A.rain_blue}.get(sec, A.rain)
     rspeed = {"chorus": 140, "verse": 70, "intro": 40, "bridge": 25}.get(sec, 15)
     oy = int((t * rspeed) % H)
     crop = rain.crop((0, H - oy, W, 2 * H - oy))
     img.alpha_composite(crop)
 
     # glow behind robot, pulsing on the beat
-    glow = {"bridge": A.glow_red, "outro": A.glow_blue, "sleep": A.glow_blue}.get(sec, A.glow)
-    gs = {"chorus": 0.55 + 0.45 * beat_hit, "verse": 0.45 + 0.2 * beat_hit}.get(sec, 0.4)
+    glow = {"bridge": A.glow_red, "fixed": A.glow_green, "outro": A.glow_blue, "sleep": A.glow_blue}.get(sec, A.glow)
+    gs = {"chorus": 0.55 + 0.45 * beat_hit, "verse": 0.45 + 0.2 * beat_hit, "fixed": 0.5 + 0.4 * beat_hit}.get(sec, 0.4)
     if sec == "bridge":
         gs = 0.35 + 0.3 * (random.Random(int(t * 8)).random() < 0.3)
+    if sec in ("chorus", "fixed"):
+        rays = A.rays.rotate(t * 9, resample=Image.BILINEAR)
+        paste_alpha(img, rays, (ROBOT_X - 650, ROBOT_FEET - 330 - 650), 0.7 + 0.3 * beat_hit)
+    sky = {"bridge": "red", "fixed": "green", "outro": "blue", "sleep": "blue"}.get(sec, "orange")
+    sky_y = FLOOR_Y - A.sky[sky].height + int(4 * math.sin(t * 0.3))
+    img.alpha_composite(A.sky[sky], (0, sky_y))
+    if sec == "bridge":  # lights flicker while it's all broken
+        if random.Random(int(t * 10)).random() < 0.25:
+            img.alpha_composite(Image.new("RGBA", (W, FLOOR_Y), (0, 0, 0, 90)))
     paste_alpha(img, glow, (ROBOT_X - 450, ROBOT_FEET - 680), gs)
 
     draw_floor(img, t, sec)
 
     li = line_index(t)
     draw_fx(img, t, li)
+    popups.draw(img, t)
 
     # robot
     st, dx, dy, tilt, sx, sy = robot_pose(t)
@@ -576,6 +658,8 @@ def render_frame(A, t):
             d.text((zx, zy), "z", font=font(F_XBOLD, 50 + k * 18), fill=col, anchor="mm")
 
     draw_bubble(img, t, li, ROBOT_X + dx + 120, ROBOT_FEET + dy - 600)
+    if t >= 2.0:
+        img.alpha_composite(A.scrim, (0, 250))
     draw_lyrics(img, A, t, li)
 
     # header + credit
@@ -590,7 +674,7 @@ def render_frame(A, t):
         rnd = random.Random(int(t * FPS) * 7)
         if rnd.random() < 0.35:
             for _ in range(rnd.randint(2, 6)):
-                y0 = rnd.randint(0, H - 80)
+                y0 = rnd.randint(0, 1050)
                 hh = rnd.randint(8, 70)
                 out[y0:y0 + hh] = np.roll(out[y0:y0 + hh], rnd.randint(-60, 60), axis=1)
         out[::4] = (out[::4] * 0.8).astype(np.uint8)
